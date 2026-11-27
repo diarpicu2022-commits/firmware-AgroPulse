@@ -1,13 +1,15 @@
 /*
  * ════════════════════════════════════════════════════════════════
- *  AgroPulse Firmware v3.0 — ESP32
+ *  SISCAN Firmware v3.0 — ESP32
  *  Plataforma: ESP32-WROOM-32D / Arduino Framework / PlatformIO
  *
  *  Arquitectura modular (SRP aplicado por módulo):
- *    sensors.h   — Auto-detección y lectura: DHT22, DHT11, FC-28, LM35
+ *    sensors.h   — Lectura de los DHT por el mux 74HC4051 y de la sonda
+ *                  de humedad de grano
+ *    energy.h    — PZEM-004T (AC, Modbus) e INA219 (riel DC, I2C)
  *    actuators.h — Control: relés (activo LOW), servo, LEDs
  *    comm.h      — WiFiManager (sin credenciales hardcodeadas), NVS,
- *                  HTTPS + ArduinoJson al backend AgroPulse
+ *                  HTTPS + ArduinoJson al backend SISCAN
  *    display.h   — OLED U8g2 con iconos, barras de progreso y menú
  *    config.h    — Toda la configuración de hardware centralizada
  *
@@ -22,26 +24,42 @@
 #include <Arduino.h>
 #include "sensors.h"
 #include "actuators.h"
+#include "control.h"
+#include "protocol.h"
 #include "comm.h"
 #include "display.h"
 #include "gps.h"
 #include "ota.h"
+#include "energy.h"
 #include "../include/config.h"
 
 // ── Estado del menú ───────────────────────────────────────────
-static EstadoMenu estadoActual   = MENU_HOME;
-static int        cursorMenu     = 0;
-static int        cursorActuador = 0;
-static int        cursorAngulo   = 2;  // índice en ANGULOS_SERVO (90° por defecto)
-static int        g_editGhId     = 0;  // valor en edición para MENU_SET_GHID
+// Variables de estado del menú: escritas en Core 1 (loop), leídas en Core 0 (displayTask).
+// En Xtensa LX6 (ESP32), lecturas/escrituras de 32 bits alineados son atómicas →
+// no necesitamos mutex para estos enteros simples.
+static volatile EstadoMenu estadoActual   = MENU_HOME;
+static volatile int        cursorMenu     = 0;
+static volatile int        cursorActuador = 0;
+static volatile int        cursorAngulo   = 2;
+static volatile int        g_editGhId     = 0;
 
 // ── Estado del sistema ────────────────────────────────────────
-static bool              g_autoMode     = false;
-static ActuatorThresholds g_thresholds;
+// Auto mode ON por defecto: la seguridad real la da el protocolo A
+// (automated=false), no este flag. Así el sistema queda operando 24/7 sin
+// intervención en cuanto el operador selecciona B/C/D en el menú OLED.
+// El comando serial 'auto:off' sigue disponible como corte manual de emergencia.
+static bool              g_autoMode     = true;
 static ActuatorState      g_autoState;
 static unsigned long      g_tLectura    = 0;
 static unsigned long      g_tUI         = 0;
-static int               g_homePage     = 0;   // 0 = página 1, 1 = página 2
+static int               g_homePage     = 0;
+
+// Protocolo de secado activo. Arranca en A (sin automatización) por
+// seguridad — el operador debe seleccionar B/C/D explícitamente desde el
+// menú OLED antes de que el calefactor/ventiladores se activen solos.
+static DryingProtocol     g_protocol         = DryingProtocol::A_TRADITIONAL;
+static int                cursorProtocolo    = 0;   // índice 0-3, refleja g_protocol
+static bool               g_protocolActive   = false; // true si el protocolo actual está operando ahora mismo
 
 // ── Debounce de botones ───────────────────────────────────────
 // GPIO25 (UP) es ADC2_CH8: el radio WiFi genera spikes breves (1-5 ciclos)
@@ -132,60 +150,49 @@ static void procesarMenu() {
     switch (estadoActual) {
 
         case MENU_HOME: {
-            // Directional page navigation (clamped) — safe with UP/DOWN auto-repeat.
-            // Toggle (1 - page) caused the page to oscillate at 120 ms when held,
-            // making the screen appear to flicker/crash.
             int numPages = max(1, (NUM_SENSORES + 2) / 3);
-            if (arr) g_homePage = max(0, g_homePage - 1);
-            if (aba) g_homePage = min(numPages - 1, g_homePage + 1);
             if (g_homePage >= numPages) g_homePage = numPages - 1;  // clamp on config reload
+            // Navegación circular: DOWN al llegar al final vuelve a la página 1,
+            // UP al llegar al inicio va a la última página.
+            if (arr) g_homePage = (g_homePage <= 0)           ? numPages - 1 : g_homePage - 1;
+            if (aba) g_homePage = (g_homePage >= numPages - 1) ? 0            : g_homePage + 1;
             if (sel) { estadoActual = MENU_ACTUADORES; cursorMenu = 0; }
             if (atr) { estadoActual = MENU_CONFIG;     cursorMenu = 0; }
             break;
         }
 
         case MENU_ACTUADORES:
-            if (arr) cursorMenu = max(0, cursorMenu - 1);
-            if (aba) cursorMenu = min(NUM_ACTUADORES - 1, cursorMenu + 1);
+            // Circular: DOWN desde el último actuador salta al primero, y viceversa.
+            // Útil si el botón UP falla — con DOWN solo se puede navegar toda la lista.
+            if (arr) cursorMenu = (cursorMenu <= 0)              ? NUM_ACTUADORES - 1 : cursorMenu - 1;
+            if (aba) cursorMenu = (cursorMenu >= NUM_ACTUADORES - 1) ? 0              : cursorMenu + 1;
             if (sel) {
                 cursorActuador = cursorMenu;
                 estadoActual   = MENU_CTRL_ACTUADOR;
-                // Pre-cargar el índice del ángulo actual del servo
-                if (actuadores[cursorActuador].esServo) {
-                    for (int i = 0; i < NUM_ANGULOS; i++) {
-                        if (ANGULOS_SERVO[i] == actuadores[cursorActuador].angulo)
-                            cursorAngulo = i;
-                    }
-                }
             }
             if (atr) { estadoActual = MENU_HOME; cursorMenu = 0; }
             break;
 
         case MENU_CTRL_ACTUADOR: {
             Actuador& a = actuadores[cursorActuador];
-            if (a.esServo) {
-                if (arr) cursorAngulo = max(0, cursorAngulo - 1);
-                if (aba) cursorAngulo = min(NUM_ANGULOS - 1, cursorAngulo + 1);
-                if (sel) {
-                    a.angulo = ANGULOS_SERVO[cursorAngulo];
-                    actuatorsApply(cursorActuador);
-                    commQueueReport(cursorActuador);  // no bloqueante
-                }
-            } else {
-                if (arr || aba || sel) {
-                    a.estado = !a.estado;
-                    actuatorsApply(cursorActuador);
-                    commQueueReport(cursorActuador);  // no bloqueante
-                }
+            // Solo SEL togglea el relay. UP/DOWN tienen conRepeat=true y
+            // causaban parpadeo rápido (toggle cada 250 ms al mantener presionado).
+            // Nota: un toggle manual mientras un protocolo automático está
+            // activo será sobreescrito en el siguiente ciclo de control (10s).
+            if (sel) {
+                a.estado = !a.estado;
+                a.lastManualToggleMs = millis();
+                actuatorsApply(cursorActuador);
+                commQueueReport(cursorActuador);  // no bloqueante
             }
             if (atr) { estadoActual = MENU_ACTUADORES; cursorMenu = cursorActuador; }
             break;
         }
 
         case MENU_CONFIG:
-            // 4 opciones: 0=WiFiInfo 1=ConfigWifi 2=CambiarID 3=Vincular
-            if (arr) cursorMenu = max(0, cursorMenu - 1);
-            if (aba) cursorMenu = min(3, cursorMenu + 1);
+            // 5 opciones: 0=WiFiInfo 1=ConfigWifi 2=CambiarID 3=Vincular 4=Protocolo — circular
+            if (arr) cursorMenu = (cursorMenu <= 0) ? 4 : cursorMenu - 1;
+            if (aba) cursorMenu = (cursorMenu >= 4) ? 0 : cursorMenu + 1;
             if (sel) {
                 if (cursorMenu == 0) {
                     estadoActual = MENU_WIFI_INFO;
@@ -196,9 +203,30 @@ static void procesarMenu() {
                     estadoActual = MENU_SET_GHID;
                 } else if (cursorMenu == 3) {
                     estadoActual = MENU_VINCULAR;
+                } else if (cursorMenu == 4) {
+                    cursorProtocolo = static_cast<int>(g_protocol);  // pre-carga selección actual
+                    estadoActual    = MENU_PROTOCOLO;
                 }
             }
             if (atr) { estadoActual = MENU_HOME; cursorMenu = 0; }
+            break;
+
+        case MENU_PROTOCOLO:
+            // Ciclo circular A→B→C→D con UP/DOWN; SEL confirma y activa.
+            if (arr) cursorProtocolo = (cursorProtocolo <= 0) ? 3 : cursorProtocolo - 1;
+            if (aba) cursorProtocolo = (cursorProtocolo >= 3) ? 0 : cursorProtocolo + 1;
+            if (sel) {
+                g_protocol = static_cast<DryingProtocol>(cursorProtocolo);
+                // Cambiar de protocolo resetea el estado de actuadores para
+                // evitar arrastrar un ON/OFF decidido bajo el protocolo anterior.
+                actuatorsReset();
+                g_autoState = ActuatorState();
+                protocolSaveActive(g_protocol);   // sobrevive a reinicios/cortes de luz
+                Serial.printf("[Protocol] Protocolo activo -> %s\n", protocolLabel(g_protocol));
+                estadoActual = MENU_CONFIG;
+                cursorMenu   = 4;
+            }
+            if (atr) { estadoActual = MENU_CONFIG; cursorMenu = 4; }
             break;
 
         case MENU_WIFI_INFO:
@@ -208,7 +236,7 @@ static void procesarMenu() {
         case MENU_WIFI_PORTAL:
             // SEL confirma → lanza portal (borra creds y reinicia)
             if (sel) {
-                displayMensaje("Reiniciando...", "Abre WiFi:", "AgroPulse-Setup", "Pass: invernadero");
+                displayMensaje("Reiniciando...", "Abre WiFi:", "SISCAN-Setup", "Pass: secadorcafe");
                 delay(1500);
                 commReiniciarWifi();   // no retorna (ESP.restart())
             }
@@ -256,9 +284,15 @@ static void procesarMenu() {
 //  SETUP
 // ════════════════════════════════════════════════════════════════
 void setup() {
+    // Lo PRIMERO de todo: dejar los 4 canales del módulo de relés en reposo.
+    // Antes de esto los GPIO están flotantes, y entre el reset y actuatorsInit()
+    // pasan casi 10 segundos (display + autochequeo de sensores + WiFi) en los
+    // que un relé podía quedar enganchado con el calefactor puesto.
+    actuatorsSafeBoot();
+
     Serial.begin(SERIAL_BAUD_RATE);
     delay(500);
-    Serial.println("\n=== AgroPulse Firmware v" FIRMWARE_VERSION " ===");
+    Serial.println("\n=== SISCAN Firmware v" FIRMWARE_VERSION " ===");
     Serial.printf("Device: %s\n\n", DEVICE_ID);
 
     // LED de estado integrado
@@ -268,14 +302,32 @@ void setup() {
     // Inicializar módulos (orden: display primero para feedback visual)
     displayInit();
     sensorsInit();
+    energyInit();      // PZEM por UART2 e INA219 por el I2C que abrió display
     actuatorsInit();   // puede llamar actuatorsSetupGPIO() con config de NVS
+    controlInit();     // estrategia (On-Off/PID) y ganancias desde NVS
+
+    // ── Auto-chequeo de sensores al arranque ──────────────────────
+    // Verifica que los DHT del multiplexor y la sonda de grano respondan
+    // antes de iniciar el secado; si alguno falla, la pantalla lo retiene
+    // 8 s para que el operador revise el cableado (con todo OK, 2 s).
+    displayMensaje("Chequeando", "sensores...", "(~6 segundos)");
+    int sensoresFallidos = sensorsSelfTest();
+    displayRenderSelfTest(sensoresFallidos);
+    delay(sensoresFallidos > 0 ? 8000 : 2000);
+
     commInit();
+
+    // Restaura el protocolo de secado activo desde NVS: si hubo un corte de
+    // energía a mitad de un secado de días, el sistema retoma el mismo
+    // protocolo en vez de caer a "A" (sin automatización) sin que el
+    // operador se dé cuenta.
+    g_protocol = protocolLoadActive();
+    Serial.printf("[Main] Protocolo restaurado: %s\n", protocolLabel(g_protocol));
 
     // Botones ANTES de WiFi: sin INPUT_PULLUP, PIN_BTN_BACK flota y puede leer
     // LOW aleatoriamente dentro de commConnectWifi(), cerrando el portal antes
-    // de que el usuario ingrese credenciales. Los pines de botones (25,23,32,33)
-    // no se solapan con los de actuadores (26,27,15,18,19), así que inicializar
-    // aquí es seguro. Se re-aplica al final por si commDownloadConfig() los toca.
+    // de que el usuario ingrese credenciales. Se re-aplica al final por si
+    // commDownloadConfig() los toca.
     for (int i = 0; i < 4; i++) {
         pinMode(botones[i].pin, INPUT_PULLUP);
     }
@@ -285,7 +337,7 @@ void setup() {
     displayClear();
 
     // Conexión WiFi con portal de configuración (WiFiManager)
-    displayMensaje("Conectando WiFi...", "", "Abre: AgroPulse-Setup", "si no hay red guardada");
+    displayMensaje("Conectando WiFi...", "", "Abre: SISCAN-Setup", "si no hay red guardada");
     commConnectWifi();
     // commConnectWifi() arranca el transceiver 2.4 GHz, que puede corromper el
     // periférico I2C del ESP32. Esperar 2 s para que el radio se estabilice
@@ -350,6 +402,8 @@ void setup() {
 
     Serial.println("[Main] Sistema listo.\n");
     Serial.println("Comandos: status | vincular | reset | auto:on/off");
+    Serial.println("          ctrl | ctrl:onoff | ctrl:pid | pid:Kp Ki Kd | step:% min");
+    Serial.println("          energia | energia:reset | pzem:addr <1|2>");
     Serial.println("  url:URL | codigo:X | nombre:TEXTO | help");
 }
 
@@ -363,6 +417,63 @@ void setup() {
 #define DISPLAY_HANG_MS  5000UL   // 5 s sin render exitoso → reinit I2C
 
 static unsigned long g_tDisplayOk = 0;  // última vez que el render completó bien
+
+/* ── Traza CSV del ensayo ──────────────────────────────────────
+ *
+ * Una linea por ciclo de sensores (10 s), con prefijo para poder sacarla de
+ * entre todo lo demas que escupe la consola:
+ *
+ *     grep "^\[CSV\]" captura.log
+ *
+ * Existe porque el registro que ya habia no sirve para identificar la planta:
+ * el backend recibe temperaturas cada 60 s pero NO recibe el ciclo de trabajo
+ * ni el estado de la ventana del calefactor, y sin la entrada no hay modelo
+ * que ajustar. Aqui van la entrada y la salida en la misma linea y con la
+ * misma marca de tiempo, que es la unica forma de que un ajuste posterior sea
+ * defendible.
+ *
+ * Va SIEMPRE, no solo durante el escalon: la fase 3 compara PID contra On-Off
+ * y necesita exactamente los mismos campos. Son ~150 B cada 10 s.
+ *
+ * `epoch` es 0 mientras NTP no haya sincronizado; `ms` (millis) es monotono y
+ * es el eje que se usa para ajustar. La hora de pared solo sirve para cruzar
+ * la corrida con la bitacora del operador y con el clima. */
+static void logCsvLinea(const SensorReadings& r) {
+    static bool cabeceraPuesta = false;
+    if (!cabeceraPuesta) {
+        Serial.println("[CSV] ms,epoch,estrategia,setpoint,tControl,tCamaInf,"
+                       "tCamaSup,tTope,tSalida,tExt,hCamaInf,hCamaSup,hTope,"
+                       "hSalida,hExt,duty,ventana,conmut,segOn,acV,acW,acKWh,"
+                       "acKWhCalef,dcV,dcW,dcWh");
+        cabeceraPuesta = true;
+    }
+
+    ControlMetrics m  = controlGetMetrics();
+    PzemReading    ac = energyGetTotal();
+    PzemReading    ch = energyGetHeater();
+    DcReading      dc = energyGetDc();
+    time_t         ep = time(nullptr);
+    if (ep < 1600000000L) ep = 0;   // NTP todavia sin sincronizar
+
+    Serial.printf("[CSV] %lu,%ld,%s,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,"
+                  "%.1f,%.1f,%.1f,%.1f,%.1f,"
+                  "%.4f,%d,%lu,%lu,"
+                  "%.1f,%.1f,%.4f,%.4f,%.3f,%.3f,%.4f\n",
+                  millis(), (long)ep,
+                  controlStrategyLabel(controlGetStrategy()),
+                  m.setpoint,
+                  r.hasControlTemperature() ? r.tempControl() : NAN,
+                  r.tempCamaInferior, r.tempCamaSuperior, r.tempTope,
+                  r.tempSalidaAire, r.tempExterior,
+                  r.humCamaInferior, r.humCamaSuperior, r.humTope,
+                  r.humSalidaAire, r.humExterior,
+                  m.duty, m.ventanaActiva ? 1 : 0,
+                  (unsigned long)m.conmutaciones, (unsigned long)m.segundosOn,
+                  ac.valid ? ac.voltage : NAN, ac.valid ? ac.power : NAN,
+                  ac.valid ? ac.energy : NAN, ch.valid ? ch.energy : NAN,
+                  dc.valid ? dc.busVoltage : NAN, dc.valid ? dc.power : NAN,
+                  dc.valid ? dc.energyWh : NAN);
+}
 
 void loop() {
     unsigned long ahora = millis();
@@ -386,17 +497,44 @@ void loop() {
 
     // 4. Lectura de sensores cada INTERVALO_LECTURA_MS
     if (ahora - g_tLectura >= INTERVALO_LECTURA_MS) {
+        energyTick();          // antes de leer sensores: alimenta el envío
         SensorReadings r = sensorsRead();
         sensorsPrintSerial(r);
-        if (g_autoMode) {
-            actuatorsAutoControl(r, g_thresholds, g_autoState);
+        logCsvLinea(r);
+
+        // El protocolo activo (A/B/C/D) decide el setpoint y si el control
+        // automático debe correr en este ciclo (p. ej. protocolo B se apaga
+        // fuera de la ventana diurna). g_autoMode es un override manual
+        // adicional expuesto por el comando serial 'auto:on/off'.
+        bool protocolWantsControl = false;
+        ActuatorThresholds thresholds = protocolResolveThresholds(g_protocol, r, protocolWantsControl);
+        g_protocolActive = protocolWantsControl;
+
+        if (g_autoMode && protocolWantsControl) {
+            actuatorsAutoControl(r, thresholds, g_autoState);
         }
         g_tLectura = ahora;
     }
 
+    /* 4b. Ventana PWM del calefactor.
+     *
+     * Va FUERA del bloque de los 10 s a propósito: el ciclo de trabajo del PID
+     * necesita resolución de milisegundos sobre la ventana de 60 s, y evaluarlo
+     * solo a cadencia de sensor daría escalones del 16 %.
+     *
+     * No reevalúa seguridad: obedece el permiso que actuatorsAutoControl()
+     * latcheó en su último ciclo, y en estrategia On-Off retorna sin tocar
+     * nada. Si el control automático está desactivado, tampoco puede encender:
+     * sin permiso concedido el tick solo sabe apagar. */
+    if (g_autoMode && g_protocolActive) actuatorsHeaterTick();
+
     // 5. Actualización del OLED cada INTERVALO_UI_MS
     if (ahora - g_tUI >= INTERVALO_UI_MS) {
-        displayRender(estadoActual, cursorMenu, cursorActuador, cursorAngulo, g_homePage, g_editGhId);
+        DryingProtocol protocoloEnPantalla = (estadoActual == MENU_PROTOCOLO)
+            ? static_cast<DryingProtocol>(cursorProtocolo)
+            : g_protocol;
+        displayRender(estadoActual, cursorMenu, cursorActuador, cursorAngulo,
+                      g_homePage, g_editGhId, protocoloEnPantalla, g_protocolActive);
         g_tUI     = ahora;
         g_tDisplayOk = ahora;  // render completó sin bloquear el loop
     }
@@ -404,6 +542,6 @@ void loop() {
     // 6. Comandos de configuración por Serial
     if (Serial.available()) {
         String cmd = Serial.readStringUntil('\n');
-        commProcessSerialCommand(cmd, g_thresholds, g_autoMode);
+        commProcessSerialCommand(cmd, g_autoMode);
     }
 }

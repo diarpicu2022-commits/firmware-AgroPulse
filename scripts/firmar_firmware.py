@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AgroPulse — Firma un firmware.bin con ECDSA P-256 (SHA-256).
+SISCAN — Firma un firmware.bin con ECDSA P-256 (SHA-256).
 
 Uso:
   python firmar_firmware.py <firmware.bin> <private_key.pem>

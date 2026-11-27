@@ -1,5 +1,5 @@
 """
-generate_hex.py  –  Post-build script para AgroPulse Firmware
+generate_hex.py  –  Post-build script para SISCAN Firmware
 Genera un archivo Intel HEX (.hex) a partir del ELF compilado por PlatformIO.
 El .hex queda en:  .pio/build/esp32doit-devkit-v1/firmware.hex
 

@@ -1,5 +1,5 @@
-#ifndef AGROPULSE_DISPLAY_H
-#define AGROPULSE_DISPLAY_H
+#ifndef SISCAN_DISPLAY_H
+#define SISCAN_DISPLAY_H
 
 /*
  * display.h — Módulo de pantalla OLED (U8g2)
@@ -14,6 +14,7 @@
 #include <U8g2lib.h>
 #include "sensors.h"
 #include "actuators.h"
+#include "protocol.h"
 #include "../include/config.h"
 
 // ── Estados del menú (también usados en main.cpp) ─────────────
@@ -26,16 +27,22 @@ enum EstadoMenu {
     MENU_VINCULAR,
     MENU_WIFI_PORTAL,   // confirmación antes de re-lanzar portal WiFiManager
     MENU_SET_GHID,      // edición numérica del ID del invernadero con ▲▼
+    MENU_PROTOCOLO,     // selección de protocolo de secado A/B/C/D
 };
 
 // ── Interfaz pública ───────────────────────────────────────────
 void displayInit();
 void displayClear();    // Fast clear (I2C already healthy — no bus reset needed)
 void displayReinit();   // Full I2C bus recovery + OLED re-init after WiFi radio
+// Pantalla de resultado del auto-chequeo de sensores al arranque
+void displayRenderSelfTest(int fallas);
+
 void displayMensaje(const char* l1, const char* l2 = "",
                     const char* l3 = "", const char* l4 = "");
 void displayRender(EstadoMenu estado, int cursorMenu,
                    int cursorActuador, int cursorAngulo,
-                   int homePage, int editGhId = 0);
+                   int homePage, int editGhId = 0,
+                   DryingProtocol protocoloActual = DryingProtocol::A_TRADITIONAL,
+                   bool protocoloActivo = false);
 
-#endif // AGROPULSE_DISPLAY_H
+#endif // SISCAN_DISPLAY_H

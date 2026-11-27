@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AgroPulse — Generador de par de claves ECDSA P-256 para firma de firmware OTA.
+SISCAN — Generador de par de claves ECDSA P-256 para firma de firmware OTA.
 
 Ejecutar UNA SOLA VEZ. Guarda private_key.pem en lugar seguro (offline/USB).
 Nunca subas private_key.pem a GitHub ni al servidor.

@@ -1,15 +1,21 @@
-#ifndef AGROPULSE_GPS_H
-#define AGROPULSE_GPS_H
+#ifndef SISCAN_GPS_H
+#define SISCAN_GPS_H
 
 /*
- * gps.h — Geolocalización por IP (ip-api.com)
+ * gps.h — Geolocalización por IP vía WiFi (ip-api.com)
  *
- * No requiere módulo GPS físico.  Usa la IP pública del ESP32
- * para obtener coordenadas aproximadas a nivel de ciudad.
- * Precisión: ~1–50 km dependiendo del ISP.
+ * No requiere módulo GPS físico. Usa la IP pública del ESP32 (ya conectado
+ * por WiFi) para obtener coordenadas aproximadas a nivel de ciudad.
+ * Precisión: ~1–50 km dependiendo del ISP — suficiente para georreferenciar
+ * la instalación fija de CISNA mientras no haya módulo GPS dedicado.
  *
  * Servicio: http://ip-api.com/json  (gratuito, sin API key, 45 req/min)
- * GPIO 16 y 17 quedan libres (Serial2 ya no se usa).
+ * GPIO 16 y 17 quedan libres (Serial2 no se usa).
+ *
+ * Migración futura a GPS real (NEO-6M u otro por UART/Serial2): basta con
+ * reimplementar gpsReadBlocking() para leer NMEA por Serial2 en vez de
+ * hacer la petición HTTP — la firma de la función y su uso en main.cpp
+ * (gpsInit() + gpsReadBlocking(lat, lng)) no cambian.
  */
 
 #include <Arduino.h>
@@ -22,4 +28,4 @@ bool gpsReadBlocking(double& lat, double& lng, uint32_t timeoutMs = 10000);
 // timeoutMs se usa como timeout HTTP (máx 10 s).
 // Retorna true y escribe lat/lng si tuvo éxito. Retorna false en error.
 
-#endif // AGROPULSE_GPS_H
+#endif // SISCAN_GPS_H

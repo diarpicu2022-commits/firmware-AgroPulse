@@ -1,4 +1,5 @@
 #include "display.h"
+
 #include "comm.h"
 #include <WiFi.h>
 #include <time.h>
@@ -10,6 +11,26 @@ static const uint8_t ICO_TEMP[]   = {0x0C, 0x12, 0x12, 0x1E, 0x1E, 0x3F, 0x3F, 0
 static const uint8_t ICO_GOTA[]   = {0x04, 0x0E, 0x1F, 0x3F, 0x3F, 0x3F, 0x1E, 0x00};
 static const uint8_t ICO_PLANTA[] = {0x08, 0x1C, 0x3E, 0x3E, 0x08, 0x08, 0x1C, 0x00};
 static const uint8_t ICO_RAYO[]   = {0x18, 0x30, 0x7E, 0x1C, 0x0E, 0x7E, 0x06, 0x00};
+
+// ── Grano de café 16×16 (XBM, LSB primero por fila) ───────────
+static const uint8_t ICO_BEAN[] = {
+    0xF0, 0x03,   // ....XXXXXX......
+    0xFC, 0x0F,   // ..XXXXXXXXXX....
+    0xFE, 0x1F,   // .XXXXXXXXXXXX...
+    0x3E, 0x1F,   // .XXXXX..XXXXX...
+    0x3F, 0x3F,   // XXXXXX..XXXXXX..
+    0x1F, 0x3E,   // XXXXX....XXXXX..
+    0x1F, 0x3E,   //    (surco central)
+    0x1F, 0x3E,
+    0x1F, 0x3E,
+    0x3F, 0x3F,   // XXXXXX..XXXXXX..
+    0x3E, 0x1F,   // .XXXXX..XXXXX...
+    0xFE, 0x1F,   // .XXXXXXXXXXXX...
+    0xFC, 0x0F,   // ..XXXXXXXXXX....
+    0xF0, 0x03,   // ....XXXXXX......
+    0x00, 0x00,
+    0x00, 0x00,
+};
 
 // Ejecuta la secuencia de 9 pulsos SCL + condición STOP para desbloquear
 // cualquier slave I2C que esté reteniendo SDA en LOW.
@@ -72,16 +93,68 @@ void displayInit() {
     oled.setContrast(220);
     Serial.printf("[Display] OLED %s\n", ok ? "iniciado OK." : "FALLO init!");
 
+    // ── Animación de inicio ───────────────────────────────────────
+    // Layout: grano (16x16 en x=6,y=30) + vapor arriba + texto a la derecha
+    const int BX = 6, BY = 30;  // bean x, y
+    const int TX = 28;           // inicio del área de texto
+
+    // Dibuja el frame base (bean + textos) sin vapor ni barra
+    auto drawBase = [&]() {
+        oled.drawRFrame(0, 0, 128, 64, 3);
+        oled.drawXBM(BX, BY, 16, 16, ICO_BEAN);
+        oled.setFont(u8g2_font_9x18B_tr);
+        oled.drawStr(TX, 21, "SISCAN");
+        oled.setFont(u8g2_font_5x7_tr);
+        oled.drawStr(TX, 31, "Secado Inteligente");
+        oled.drawLine(TX, 35, 126, 35);
+        oled.drawStr(TX, 44, "Firmware v" FIRMWARE_VERSION);
+    };
+
+    // Fase 1: vapor animado (6 frames × 200 ms = 1.2 s)
+    for (int frame = 0; frame < 6; frame++) {
+        oled.clearBuffer();
+        drawBase();
+
+        // 3 vapores en zigzag ascendente, turno por frame (ciclo de 3)
+        int shift = (frame % 3) * 3;
+        int sy = BY - 5 - shift;  // base de cada vapor (sobre el grano)
+        if (sy > 6) {
+            oled.drawLine( 9, sy,   10, sy-3);
+            oled.drawLine(10, sy-3,  9, sy-6);
+            oled.drawLine(14, sy-2, 15, sy-5);
+            oled.drawLine(15, sy-5, 14, sy-8);
+            oled.drawLine(20, sy,   21, sy-3);
+            oled.drawLine(21, sy-3, 20, sy-6);
+        }
+
+        oled.drawFrame(TX, 49, 97, 9);
+        oled.sendBuffer();
+        delay(200);
+    }
+
+    // Fase 2: barra de progreso se llena (32 pasos × 25 ms = 0.8 s)
+    for (int fill = 0; fill <= 95; fill += 3) {
+        oled.clearBuffer();
+        drawBase();
+        oled.drawFrame(TX, 49, 97, 9);
+        if (fill > 0) oled.drawBox(TX + 1, 50, fill, 7);
+        char pct[6];
+        snprintf(pct, sizeof(pct), "%3d%%", (int)(fill * 100 / 95));
+        oled.setFont(u8g2_font_4x6_tr);
+        oled.drawStr(TX + 38, 57, pct);
+        oled.sendBuffer();
+        delay(25);
+    }
+
+    // Fase 3: "Listo!" 0.5 s
     oled.clearBuffer();
-    oled.setFont(u8g2_font_9x18B_tr);
-    oled.drawStr(5, 22, "AgroPulse");
-    oled.setFont(u8g2_font_6x10_tr);
-    oled.drawStr(10, 38, "Firmware v" FIRMWARE_VERSION);
-    oled.drawLine(0, 42, 127, 42);
+    drawBase();
+    oled.drawFrame(TX, 49, 97, 9);
+    oled.drawBox(TX + 1, 50, 95, 7);
     oled.setFont(u8g2_font_5x7_tr);
-    oled.drawStr(10, 54, "ESP32  Iniciando...");
+    oled.drawStr(TX + 26, 57, "Listo!");
     oled.sendBuffer();
-    delay(2500);
+    delay(500);
 }
 
 // Fast clear: only valid when I2C is known-healthy (before WiFi radio starts).
@@ -183,18 +256,13 @@ static void dibujarHome(int pagina) {
             oled.drawStr(10, y, buf);
         } else {
             alguno = true;
-            bool esHumedad = (strcmp(sensores[i].icono, "GOTA") == 0 ||
-                              strcmp(sensores[i].tipo,  "SOIL_MOISTURE") == 0);
-            bool esCorriente = (strcmp(sensores[i].tipo, "CURRENT") == 0);
+            // La corriente ya no es un sensor de esta lista: el ACS712 salió
+            // del diseño y el consumo lo reportan el PZEM y el INA219.
+            bool esHumedad = (strcmp(sensores[i].icono, "GOTA") == 0);
             if (esHumedad) {
                 sprintf(buf, "%-9s%3.0f%%", sensores[i].nombre, sensores[i].valor);
                 oled.drawStr(10, y, buf);
                 dibujarBarra(95, y - 7, 32, 8, sensores[i].valor);
-            } else if (esCorriente) {
-                // Muestra corriente y potencia en la misma línea: "Corrient 1.5A 18W"
-                float watts = ACS712_VOLTAGE * sensores[i].valor;
-                sprintf(buf, "%-8s %.1fA%3.0fW", sensores[i].nombre, sensores[i].valor, watts);
-                oled.drawStr(10, y, buf);
             } else {
                 sprintf(buf, "%-9s%5.1f%s", sensores[i].nombre, sensores[i].valor, sensores[i].unidad);
                 oled.drawStr(10, y, buf);
@@ -209,10 +277,30 @@ static void dibujarHome(int pagina) {
         oled.drawStr(15, 40, "Detectando...");
     }
 
-    // Indicador de página + controles
+    // Pie: estado del secado si el backend lo reportó, si no los controles.
+    // El peso de retiro es el dato que el operario necesita ver sin abrir el
+    // panel web, así que gana el espacio del pie cuando está disponible.
     oled.setFont(u8g2_font_4x6_tr);
-    char footer[26];
-    sprintf(footer, "[%d/2]ARR/ABA  SEL  ATR", pagina + 1);
+    char footer[32];
+    DryingStatus d = commGetDryingStatus();
+    if (d.valido && d.hayLote && d.pesoRetiroMinG > 0) {
+        if (d.listo)            snprintf(footer, sizeof(footer), "CAFE LISTO - retirar!");
+        else if (d.sobreSecado) snprintf(footer, sizeof(footer), "SOBRE-SECADO %.0fg", d.pesoActualG);
+        else if (d.pesoActualG >= 0)
+            snprintf(footer, sizeof(footer), "%.0fg -> retiro %.0f-%.0fg",
+                     d.pesoActualG, d.pesoRetiroMinG, d.pesoRetiroMaxG);
+        else
+            snprintf(footer, sizeof(footer), "Retiro: %.0f-%.0f g",
+                     d.pesoRetiroMinG, d.pesoRetiroMaxG);
+        if (d.alertCount > 0) {
+            char tmp[38];
+            snprintf(tmp, sizeof(tmp), "%s  (%d!)", footer, d.alertCount);
+            strncpy(footer, tmp, sizeof(footer) - 1); footer[sizeof(footer)-1] = 0;
+        }
+    } else {
+        int numPags = max(1, (NUM_SENSORES + 2) / 3);
+        snprintf(footer, sizeof(footer), "[%d/%d]ARR/ABA SEL ATR", pagina + 1, numPags);
+    }
     oled.drawStr(0, 63, footer);
 }
 
@@ -230,10 +318,7 @@ static void dibujarActuadores(int cursorMenu) {
         bool sel = (i == cursorMenu);
         if (sel) { oled.drawRBox(0, y - 9, 118, 12, 2); oled.setDrawColor(0); }
         char buf[22];
-        if (actuadores[i].esServo)
-            sprintf(buf, "%-8s  %3ddeg", actuadores[i].nombre, actuadores[i].angulo);
-        else
-            sprintf(buf, "%-8s  %s", actuadores[i].nombre, actuadores[i].estado ? " ON" : "OFF");
+        sprintf(buf, "%-12s  %s", actuadores[i].nombre, actuadores[i].estado ? " ON" : "OFF");
         oled.drawStr(3, y, buf);
         if (sel) oled.setDrawColor(1);
     }
@@ -246,63 +331,64 @@ static void dibujarActuadores(int cursorMenu) {
     oled.drawStr(0, 63, "ARR/ABA  SEL:ctrl  ATR:home");
 }
 
-// ── Control de actuador individual ───────────────────────────
-static void dibujarCtrlActuador(int cursorActuador, int cursorAngulo) {
+// ── Control de actuador individual (relé ON/OFF) ──────────────
+static void dibujarCtrlActuador(int cursorActuador) {
     Actuador& a = actuadores[cursorActuador];
     oled.setFont(u8g2_font_7x13B_tr);
     oled.drawStr(0, 14, a.nombre);
     oled.drawLine(0, 16, 127, 16);
 
-    if (a.esServo) {
-        oled.setFont(u8g2_font_6x10_tr);
-        oled.drawStr(0, 30, "Angulo:");
-        for (int i = 0; i < NUM_ANGULOS; i++) {
-            int  x = 4 + i * 24;
-            char buf[5];
-            sprintf(buf, "%3d", ANGULOS_SERVO[i]);
-            if (i == cursorAngulo) {
-                oled.drawRBox(x - 2, 32, 22, 14, 2);
-                oled.setDrawColor(0);
-                oled.drawStr(x, 43, buf);
-                oled.setDrawColor(1);
-            } else {
-                oled.drawRFrame(x - 2, 32, 22, 14, 2);
-                oled.drawStr(x, 43, buf);
-            }
-        }
-        oled.setFont(u8g2_font_4x6_tr);
-        char actBuf[20];
-        sprintf(actBuf, "Actual: %d deg", a.angulo);
-        oled.drawStr(0, 56, actBuf);
-        oled.drawStr(0, 63, "ARR/ABA:selec  SEL:aplicar");
-    } else {
-        oled.setFont(u8g2_font_9x18B_tr);
-        const char* etiqueta = a.estado ? "ENCENDIDO" : "APAGADO";
-        int w = oled.getStrWidth(etiqueta);
-        oled.drawStr((128 - w) / 2, 48, etiqueta);
-        if (a.estado) oled.drawDisc(12, 38, 9);
-        else          oled.drawCircle(12, 38, 9);
-        oled.setFont(u8g2_font_4x6_tr);
-        oled.drawStr(0, 63, "SEL/ARR/ABA:toggle  ATR:volver");
-    }
+    oled.setFont(u8g2_font_9x18B_tr);
+    const char* etiqueta = a.estado ? "ENCENDIDO" : "APAGADO";
+    int w = oled.getStrWidth(etiqueta);
+    oled.drawStr((128 - w) / 2, 48, etiqueta);
+    if (a.estado) oled.drawDisc(12, 38, 9);
+    else          oled.drawCircle(12, 38, 9);
+    oled.setFont(u8g2_font_4x6_tr);
+    oled.drawStr(0, 63, "SEL:ON/OFF (manual)  ATR:volver");
+}
+
+// ── Selección de protocolo de secado A/B/C/D ──────────────────
+static void dibujarProtocolo(DryingProtocol actual, bool activo) {
+    ProtocolSettings s = protocolGetSettings(actual);
+    oled.setFont(u8g2_font_7x13B_tr);
+    oled.drawStr(0, 14, "Protocolo secado");
+    oled.drawLine(0, 16, 127, 16);
+
+    oled.setFont(u8g2_font_9x18B_tr);
+    int w = oled.getStrWidth(s.label);
+    oled.drawStr((128 - w) / 2, 38, s.label);
+
+    oled.setFont(u8g2_font_6x10_tr);
+    char buf[24];
+    if (s.automated) sprintf(buf, "Setpoint: %.0f C", s.targetTempC);
+    else             sprintf(buf, "Sin automatizacion");
+    oled.drawStr(0, 50, buf);
+
+    oled.setFont(u8g2_font_5x7_tr);
+    oled.drawStr(0, 59, activo ? "Control: ACTIVO" : "Control: EN ESPERA");
+    oled.setFont(u8g2_font_4x6_tr);
+    oled.drawStr(0, 63, "ARR/ABA:cambiar  SEL:aplicar  ATR:volver");
 }
 
 // ── Menú configuración (ventana deslizante de 3) ─────────────
 static void dibujarConfig(int cursorMenu) {
-    // 0=WiFi Info, 1=Config WiFi (portal), 2=Cambiar ID, 3=Vincular
+    // 0=WiFi Info, 1=Config WiFi (portal), 2=Cambiar ID, 3=Vincular, 4=Protocolo
     const char* opciones[] = {
         " WiFi Info",
         " Config WiFi",
         " Cambiar ID GH",
-        " Vincular"
+        " Vincular",
+        " Protocolo secado"
     };
+    const int NUM_OPCIONES = 5;
     oled.setFont(u8g2_font_6x10_tr);
     oled.drawStr(0, 10, "Configuracion");
     oled.drawLine(0, 12, 127, 12);
 
     // Ventana de 3 ítems centrada en el cursor (igual que actuadores)
-    int inicio = max(0, min(cursorMenu - 1, 4 - 3));
-    for (int i = inicio; i < 4 && i < inicio + 3; i++) {
+    int inicio = max(0, min(cursorMenu - 1, NUM_OPCIONES - 3));
+    for (int i = inicio; i < NUM_OPCIONES && i < inicio + 3; i++) {
         int  y   = 25 + (i - inicio) * 13;
         bool sel = (i == cursorMenu);
         if (sel) { oled.drawRBox(0, y - 9, 118, 12, 2); oled.setDrawColor(0); }
@@ -312,8 +398,8 @@ static void dibujarConfig(int cursorMenu) {
 
     // Indicadores de scroll
     oled.setFont(u8g2_font_4x6_tr);
-    if (inicio > 0)       oled.drawStr(121, 22, "^");
-    if (inicio + 3 < 4)   oled.drawStr(121, 57, "v");
+    if (inicio > 0)                 oled.drawStr(121, 22, "^");
+    if (inicio + 3 < NUM_OPCIONES)  oled.drawStr(121, 57, "v");
     oled.drawStr(0, 63, "ARR/ABA:nav  SEL:entrar  ATR:home");
 }
 
@@ -324,8 +410,8 @@ static void dibujarWifiPortal() {
     oled.drawLine(0, 12, 127, 12);
     oled.setFont(u8g2_font_5x7_tr);
     oled.drawStr(0, 27, "Conecta tu celular a:");
-    oled.drawStr(0, 38, "WiFi: AgroPulse-Setup");
-    oled.drawStr(0, 49, "Pass: invernadero");
+    oled.drawStr(0, 38, "WiFi: SISCAN-Setup");
+    oled.drawStr(0, 49, "Pass: secadorcafe");
     oled.drawStr(0, 60, "y edita URL + ID GH");
     oled.setFont(u8g2_font_4x6_tr);
     oled.drawStr(0, 63, "SEL:activar  ATR:cancelar");
@@ -334,7 +420,7 @@ static void dibujarWifiPortal() {
 // ── Editor de ID del invernadero ──────────────────────────────
 static void dibujarSetGhId(int editGhId) {
     oled.setFont(u8g2_font_6x10_tr);
-    oled.drawStr(0, 10, "ID Invernadero");
+    oled.drawStr(0, 10, "ID Secador");
     oled.drawLine(0, 12, 127, 12);
 
     // Valor actual grande y centrado
@@ -363,8 +449,8 @@ static void dibujarWifi() {
     } else {
         oled.drawStr(0, 28, "SIN CONEXION");
         oled.setFont(u8g2_font_5x7_tr);
-        oled.drawStr(0, 42, "Abre: AgroPulse-Setup");
-        oled.drawStr(0, 52, "Pass: invernadero");
+        oled.drawStr(0, 42, "Abre: SISCAN-Setup");
+        oled.drawStr(0, 52, "Pass: secadorcafe");
     }
     oled.setFont(u8g2_font_4x6_tr);
     oled.drawStr(0, 63, "ATR: volver");
@@ -394,20 +480,164 @@ static void dibujarVincular() {
     oled.drawStr(0, 63, "SEL:vincular  ATR:volver");
 }
 
+/* ══════════════ Avisos a pantalla completa ══════════════════════
+ *
+ * Dos cosas tienen que verse SIN que nadie abra el panel web:
+ *   1. que el café ya llegó al punto de retiro del método Gravimet, y
+ *   2. las alertas críticas (temperatura sobre 50 °C, sensor caído...).
+ *
+ * Ambas se pintan encima de cualquier pantalla, porque perder el punto de
+ * retiro cuesta calidad y peso comercial. El aviso de "listo" es persistente
+ * (alterna con la pantalla normal mientras la condición siga vigente); el de
+ * alerta se muestra unos segundos cada vez que llega una distinta.
+ */
+#define AVISO_CICLO_MS   6000   // alterna aviso/pantalla normal cada 6 s
+#define AVISO_VISIBLE_MS 3000   // de esos 6 s, 3 son del aviso
+
+static char s_ultimaAlerta[64] = "";
+static unsigned long s_alertaHastaMs = 0;
+
+/** Pantalla completa de "café en su punto" / "sobre-secado". */
+static void dibujarAvisoCafe(const DryingStatus& d) {
+    const bool over = d.sobreSecado;
+    oled.drawFrame(0, 0, 128, 64);
+    oled.drawBox(2, 2, 124, 14);
+    oled.setFont(u8g2_font_6x10_tr);
+    oled.setDrawColor(0);
+    oled.drawStr(over ? 14 : 24, 12, over ? "CAFE SOBRE-SECADO" : "*** CAFE LISTO ***");
+    oled.setDrawColor(1);
+
+    char buf[26];
+    oled.setFont(u8g2_font_5x7_tr);
+    oled.drawStr(5, 27, d.loteNombre);
+
+    oled.setFont(u8g2_font_6x10_tr);
+    if (d.pesoActualG >= 0) {
+        snprintf(buf, sizeof(buf), "Muestra: %.0f g", d.pesoActualG);
+        oled.drawStr(5, 41, buf);
+    }
+    oled.setFont(u8g2_font_5x7_tr);
+    snprintf(buf, sizeof(buf), "Retiro: %.0f-%.0f g", d.pesoRetiroMinG, d.pesoRetiroMaxG);
+    oled.drawStr(5, 52, buf);
+    oled.drawStr(5, 62, over ? "Retiralo YA: perdio peso"
+                             : "Retira el cafe del secador");
+}
+
+/** Pantalla completa de alerta importante. */
+static void dibujarAvisoAlerta(const DryingStatus& d) {
+    oled.drawFrame(0, 0, 128, 64);
+    oled.drawBox(2, 2, 124, 14);
+    oled.setFont(u8g2_font_6x10_tr);
+    oled.setDrawColor(0);
+    bool crit = (strcmp(d.alertNivel, "CRITICAL") == 0);
+    oled.drawStr(crit ? 28 : 34, 12, crit ? "!! ALERTA !!" : "AVISO");
+    oled.setDrawColor(1);
+
+    // El mensaje viene recortado a 60 caracteres del backend; aquí se parte en
+    // líneas de 25 (lo que entra con la fuente de 5x7 px).
+    oled.setFont(u8g2_font_5x7_tr);
+    char linea[26];
+    int y = 26;
+    const char* p = d.alertMsg;
+    for (int l = 0; l < 4 && *p; l++) {
+        int n = 0;
+        while (n < 25 && p[n]) n++;
+        // corta en el último espacio para no partir palabras a la mitad
+        if (p[n]) { int c = n; while (c > 8 && p[c] != ' ') c--; if (c > 8) n = c; }
+        strncpy(linea, p, n); linea[n] = 0;
+        oled.drawStr(4, y, linea);
+        p += n; while (*p == ' ') p++;
+        y += 9;
+    }
+}
+
+/** ¿Toca mostrar un aviso encima de la pantalla normal? */
+static bool avisoActivo(const DryingStatus& d, bool& esAlerta) {
+    esAlerta = false;
+    if (!d.valido) return false;
+
+    // Alerta nueva → se muestra unos segundos seguidos.
+    if (d.alertMsg[0] && strcmp(d.alertMsg, s_ultimaAlerta) != 0) {
+        strncpy(s_ultimaAlerta, d.alertMsg, sizeof(s_ultimaAlerta) - 1);
+        s_alertaHastaMs = millis() + 8000;
+    }
+    if (millis() < s_alertaHastaMs &&
+        (strcmp(d.alertNivel, "CRITICAL") == 0 || strcmp(d.alertNivel, "WARNING") == 0)) {
+        esAlerta = true;
+        return true;
+    }
+    // Café listo / sobre-secado: parpadea indefinidamente mientras siga así.
+    if (d.hayLote && (d.listo || d.sobreSecado))
+        return (millis() % AVISO_CICLO_MS) < AVISO_VISIBLE_MS;
+    return false;
+}
+
 // ── Dispatcher principal ──────────────────────────────────────
 void displayRender(EstadoMenu estado, int cursorMenu,
                    int cursorActuador, int cursorAngulo,
-                   int homePage, int editGhId) {
+                   int homePage, int editGhId,
+                   DryingProtocol protocoloActual, bool protocoloActivo) {
+    (void)cursorAngulo;  // ya no aplica (sin servo en el secador) — se conserva por compatibilidad de firma
+
+    // Los avisos solo interrumpen el HOME: si el operador está navegando el
+    // menú, se respeta lo que esté haciendo.
+    DryingStatus d = commGetDryingStatus();
+    bool esAlerta = false;
+    if (estado == MENU_HOME && avisoActivo(d, esAlerta)) {
+        oled.clearBuffer();
+        if (esAlerta) dibujarAvisoAlerta(d);
+        else          dibujarAvisoCafe(d);
+        oled.sendBuffer();
+        return;
+    }
+
     oled.clearBuffer();
     switch (estado) {
-        case MENU_HOME:          dibujarHome(homePage);                             break;
-        case MENU_ACTUADORES:    dibujarActuadores(cursorMenu);                     break;
-        case MENU_CTRL_ACTUADOR: dibujarCtrlActuador(cursorActuador, cursorAngulo); break;
-        case MENU_CONFIG:        dibujarConfig(cursorMenu);                         break;
-        case MENU_WIFI_INFO:     dibujarWifi();                                     break;
-        case MENU_VINCULAR:      dibujarVincular();                                 break;
-        case MENU_WIFI_PORTAL:   dibujarWifiPortal();                               break;
-        case MENU_SET_GHID:      dibujarSetGhId(editGhId);                          break;
+        case MENU_HOME:          dibujarHome(homePage);                                    break;
+        case MENU_ACTUADORES:    dibujarActuadores(cursorMenu);                            break;
+        case MENU_CTRL_ACTUADOR: dibujarCtrlActuador(cursorActuador);                      break;
+        case MENU_CONFIG:        dibujarConfig(cursorMenu);                                break;
+        case MENU_WIFI_INFO:     dibujarWifi();                                            break;
+        case MENU_VINCULAR:      dibujarVincular();                                        break;
+        case MENU_WIFI_PORTAL:   dibujarWifiPortal();                                       break;
+        case MENU_SET_GHID:      dibujarSetGhId(editGhId);                                 break;
+        case MENU_PROTOCOLO:     dibujarProtocolo(protocoloActual, protocoloActivo);        break;
+    }
+    oled.sendBuffer();
+}
+
+// ── Pantalla de auto-chequeo de sensores (arranque) ───────────
+// Muestra el resultado del self-test: solo un DHT22 por fila (la pareja
+// temp/hum comparte GPIO, así que se agrupa por pin). Con fallas, la
+// pantalla se mantiene más tiempo en setup() para que el operador la lea.
+void displayRenderSelfTest(int fallas) {
+    oled.clearBuffer();
+    oled.setFont(u8g2_font_6x10_tr);
+    oled.drawStr(0, 10, fallas == 0 ? "Sensores: TODO OK" : "REVISAR SENSORES!");
+    oled.drawLine(0, 12, 127, 12);
+
+    oled.setFont(u8g2_font_5x7_tr);
+    int y = 22;
+    int shownPins[MAX_SENSORES]; int nShown = 0;
+    for (int i = 0; i < NUM_SENSORES && y <= 63; i++) {
+        // agrupar por GPIO: un DHT22/DHT11 físico da 2 entradas (T+H) → mostrar una sola fila
+        bool isDHT = (strcmp(sensores[i].protocol, "DHT22") == 0 ||
+                      strcmp(sensores[i].protocol, "DHT11") == 0);
+        bool yaMostrado = false;
+        for (int s = 0; s < nShown; s++)
+            if (shownPins[s] == sensores[i].gpioPin && isDHT) yaMostrado = true;
+        if (yaMostrado) continue;
+        if (isDHT) shownPins[nShown++] = sensores[i].gpioPin;
+
+        char buf[26];
+        // quita prefijo "T "/"H " del nombre para la fila agrupada
+        const char* nom = sensores[i].nombre;
+        if ((nom[0]=='T' || nom[0]=='H') && nom[1]==' ') nom += 2;
+        snprintf(buf, sizeof(buf), "%-11s g%-2d %s",
+                 nom, sensores[i].gpioPin,
+                 sensores[i].conectado ? "OK" : "FALLA");
+        oled.drawStr(0, y, buf);
+        y += 8;
     }
     oled.sendBuffer();
 }

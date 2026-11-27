@@ -1,5 +1,5 @@
-#ifndef AGROPULSE_OTA_H
-#define AGROPULSE_OTA_H
+#ifndef SISCAN_OTA_H
+#define SISCAN_OTA_H
 
 /*
  * ota.h — Actualización de firmware OTA con firma ECDSA P-256
@@ -22,4 +22,4 @@
 // Si hay actualización válida: flashea y reinicia (no retorna).
 bool otaCheck();
 
-#endif // AGROPULSE_OTA_H
+#endif // SISCAN_OTA_H

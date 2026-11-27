@@ -2,6 +2,7 @@
 #include "comm.h"
 #include "display.h"
 #include "../include/config.h"
+#include "../include/siscan_ca.h"   // anclas de confianza TLS
 
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -72,10 +73,12 @@ bool otaCheck() {
         return false;
     }
 
-    // El cliente no verifica el certificado TLS del servidor.
-    // La seguridad real la aporta la firma ECDSA: aunque un atacante intercepte
-    // el tráfico, no puede forjar un binario con firma válida sin la clave privada.
-    s_otaClient.setInsecure();
+    // La firma ECDSA ya impedía instalar un binario forjado, pero sin verificar
+    // el certificado el canal seguía siendo interceptable: se podía espiar qué
+    // versión corre el equipo y bloquear o retrasar una actualización de
+    // seguridad. Ahora se valida contra las raíces ancladas (siscan_ca.h);
+    // la firma ECDSA se mantiene como segunda barrera.
+    s_otaClient.setCACert(SISCAN_ROOT_CA);
 
     // ── 1. Verificar versión disponible ───────────────────────────────────────
     HTTPClient httpVer;
